@@ -240,13 +240,16 @@ class RyFeatureProtocol(Protocol):
     这一代接收器和 Nordic 52 完全不同：只有 feature 报告、没有 output 报告，
     所以老协议「写 output report」的路径一律失败（表现为 no_api）。
 
-    协议逆向自 VGN VHUB 的 RyMsServe：
+    协议逆向自 VGN VHUB 的 RyMsServe（resources/app.asar 明文 JS）：
       下发  64 字节： [0]=命令字 [1]=参数 [6]=校验(255 - 前 6 字节和) 其余补 0
-      回包  64 字节： [0]=响应标志(1=接收器已同步) [2]=电量百分比
+      回包  64 字节（getFeature 后去掉 report id 记为 result）：
+        result[4] == 1   设备已休眠（官方 setStatus 据此置 isSleep）
+        result[4] == 0   设备在线，result[2] 为电量百分比
+        result[0] == 0   仅表示本轮无鼠标上行数据（官方 getDongleData 据此重试），
+                         不影响 result[2]/result[4] 的解读；不能拿来判同步
 
-    实测 Dragonfly 3 Ultra（391D:1A25）发 0xF7 后回包 `01 00 64 01 01 01 02`，
-    即 100%；不发命令时回包首字节为 0（接收器尚未同步），此时补一条链路
-    准备命令（0xF6 arg=5）再读一次。
+    官方每 2 s 发一次 0xF7 读状态；休眠时保留上一次电量、不更新数值。
+    实测在线帧 result = `00 00 64 01 00 01 02 00`：休眠位=0、电量=100%。
     """
     name = "VGN Ry Feature (VGN 无线鼠标)"
     priority = 95
@@ -255,6 +258,10 @@ class RyFeatureProtocol(Protocol):
     USAGE_PAGE = 0xFFFF
     CMD_STATUS = 0xF7         # 接收器状态块（含电量）
     CMD_LINK = 0xF6           # 链路准备
+    CMD_LINK_ARG = 0x05
+    OFFSET_LEVEL = 2          # result[2]：电量百分比
+    OFFSET_SLEEP = 4          # result[4]：1=设备休眠
+    MIN_FRAME = 5
 
     def _collection(self, device: DeviceInfo):
         for i in device.vendor_collections:
@@ -275,9 +282,27 @@ class RyFeatureProtocol(Protocol):
     @staticmethod
     def _read(dev: HidDevice, size: int) -> Optional[bytes]:
         raw = dev.get_feature(0x00, size)
-        if not raw or len(raw) < 4:
+        if not raw or len(raw) < 6:
             return None
         return raw[1:]                              # 去掉 report id
+
+    @classmethod
+    def parse(cls, data: Optional[bytes]) -> Optional[BatteryReading]:
+        """把去掉 report id 的回包解析成读数；帧无效返回 None。"""
+        if data is None or len(data) < cls.MIN_FRAME or not any(data):
+            return None
+        sleeping = data[cls.OFFSET_SLEEP] == 1
+        level = data[cls.OFFSET_LEVEL]
+        # 休眠帧里的电量是接收器缓存的旧值：0 视为无效（可能只是字段未填充），
+        # 由调度器的 last_percent 兜底；1..100 直接采用。
+        if sleeping:
+            return BatteryReading(percent=level if 1 <= level <= 100 else None,
+                                  status=ST_SLEEPING, protocol=cls.name,
+                                  connection="2.4G", detail="设备已休眠")
+        if 0 <= level <= 100:
+            return BatteryReading(percent=level, status=ST_OK,
+                                  protocol=cls.name, connection="2.4G")
+        return None
 
     def query(self, device: DeviceInfo) -> BatteryReading:
         coll = self._collection(device)
@@ -300,22 +325,18 @@ class RyFeatureProtocol(Protocol):
                                           detail=f"写入被拒绝 err={dev.last_error}")
                     continue
                 data = self._read(dev, size)
-                if data is None or data[0] == 0:
-                    # 接收器还没和鼠标对上话，补一次链路准备
-                    dev.set_feature(self._frame(self.CMD_LINK, 5, size))
+                if data is None or not any(data):
+                    # 接收器刚上电、还没跟鼠标对上话：按官方 dongleInit 补一次链路准备
+                    dev.set_feature(self._frame(self.CMD_LINK, self.CMD_LINK_ARG, size))
                     dev.set_feature(self._frame(self.CMD_STATUS, 0, size))
                     data = self._read(dev, size)
-                if data is None or data[0] == 0:
-                    last = BatteryReading(status=ST_SLEEPING, protocol=self.name,
-                                          detail="接收器未同步")
-                    continue
-                level = data[2]
-                if 0 <= level <= 100:
-                    return BatteryReading(percent=level, status=ST_OK,
-                                          protocol=self.name, connection="2.4G")
-                last = BatteryReading(status=ST_ERROR, protocol=self.name,
-                                      detail=f"异常回包 {hexs(data, 12)}")
-                break
+                reading = self.parse(data)
+                if reading is not None:
+                    return reading
+                last = (BatteryReading(status=ST_SLEEPING, protocol=self.name, detail="无响应")
+                        if data is None or not any(data) else
+                        BatteryReading(status=ST_ERROR, protocol=self.name,
+                                       detail=f"异常回包 {hexs(data, 12)}"))
             finally:
                 dev.close()
         return last
